@@ -1,0 +1,8 @@
+*.log
+logs/
+*.pyc
+build/
+*/build/
+.cache/
+.vscode/
+sdkconfig*.*

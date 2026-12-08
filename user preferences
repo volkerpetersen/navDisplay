@@ -1,0 +1,8 @@
+    "cmake.sourceDirectory": "${workspaceFolder}",
+    "idf.currentSetup": "E:\\esp\\v6.1.1\\esp-idf",
+    "clangd.path": "E:\\esp\\v6.1.1\\esp-idf\\tools\\esp-clangd\\esp-21.1.3_20260408\\esp-clangd\\bin\\clangd.exe",
+    "clangd.arguments": [
+        "--background-index",
+        "--query-driver=**",
+        "--compile-commands-dir=e:\\OneDrive\\Python_Projects\\esp32-s3\\navDisplay\\build"
+    ]
