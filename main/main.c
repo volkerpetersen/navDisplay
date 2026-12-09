@@ -298,7 +298,8 @@ void app_main(void)
     wifi_connect();
     xTaskCreate(udp_task, "udp_rx", 6144, NULL, 5, NULL);
 
-    // Placeholder for your display code: read the latest values once per second.
+    // Placeholder for your display code: read the latest 
+    // values once per second.
     for (;;) {
         double bsp, twd;
         int64_t age_ms;
