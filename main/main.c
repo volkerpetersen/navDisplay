@@ -32,9 +32,9 @@ static const char *TAG = "expedition";
 static EventGroupHandle_t wifi_events;
 #define CONNECTED_BIT BIT0
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------
 // Latest values (boat 0 only)
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------
 typedef struct {
     double  value;
     int64_t updated_us;     // esp_timer_get_time() at last update
@@ -98,10 +98,11 @@ static void store_value(int channel, double value)
     }
 }
 
-// ---------------------------------------------------------------------------
+// ------------------------------------------------------------------
 // Expedition protocol decoder
-// Format: #boat,channel,value,channel,value,...*XX   (XX = hex XOR checksum)
-// ---------------------------------------------------------------------------
+// Format: #boat,channel,value,channel,value,...*XX   
+//         (XX = hex XOR checksum)
+// ---------------------------------------------------------------------
 static void parse_line(char *line)
 {
     if (line[0] != '#') return;
@@ -169,9 +170,9 @@ static void handle_datagram(char *data)
     }
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------
 // UDP receive task
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------
 static int open_udp_socket(void)
 {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -227,9 +228,9 @@ static void udp_task(void *arg)
     }
 }
 
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------
 // Wi-Fi
-// ---------------------------------------------------------------------------
+// --------------------------------------------------------------
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
@@ -291,7 +292,7 @@ void wifi_connect(void)
     xEventGroupWaitBits(wifi_events, CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
 }
 
-// ---------------------------------------------------------------------------
+// ----------------------------------------------------------------
 void app_main(void)
 {
     wifi_connect();
