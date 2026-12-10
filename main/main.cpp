@@ -3,15 +3,16 @@
 Expedition UDP receiver & LVGL Display for ESP32-S3 (ESP-IDF)
 ---------------------------------------------------------------------
 
+manual compiling:
+ - open IDF 6.1.1 shell/console
+ - cd into directory for navDisplay
+ - idf.py build
+ - ninja -C build -j 1 (to see all build errors)
+ - idf.py menuconfig to change configurations (RAM, etc)
+
 make sure to have in sdkconfig
  CONFIG_LV_FONT_MONTSERRAT_40 = y
  CONFIG_LV_FONT_MONTSERRAT_14 = y
-
- run in idf console at your current project directory
- ninja -C build -j 1
- to see all build errors
-
- run idf.py menuconfig to change configurations (RAM, etc)
 
 
 1) Hardware / BSP Layer (port_bsp, lvgl_bsp): Encapsulates pinouts, bus timing, SPI/I2C init, and the RTOS lock mechanism.
@@ -20,7 +21,7 @@ make sure to have in sdkconfig
 
 3) Presentation Layer (page1.cpp, display_pages.h): Pure UI layout and setters (page1_set_twa), unaware of where data originates.
 
-4) Application / Orchestrator (app_main, display_update_task): Pulls from the data store and pushes to UI setters under the LVGL mutex.
+4) Application / Orchestrator (app_main, ui_task): Pulls from the data store and pushes to UI setters under the LVGL mutex.
 ---------------------------------------------------------------------
 */
 
@@ -28,14 +29,16 @@ make sure to have in sdkconfig
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
+
+#include "driver/gpio.h"
 
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -48,12 +51,14 @@ make sure to have in sdkconfig
 // Display & LVGL Port Drivers
 #include "display_bsp.h"
 #include "lvgl_bsp.h"
+#include "user_config.h"
 
 // Custom Application UI
 #include "display_pages.h"
-#include "user_config.h"
+
 
 // --- Configuration ---
+//#define UI_DEMO 1
 #define WIFI_SSID "navDisplay"
 #define WIFI_PASSWORD "zigzag.269"
 #define UDP_PORT 55055
@@ -66,16 +71,27 @@ make sure to have in sdkconfig
 #define CH_TWA 4
 #define CH_TWD 6
 #define CH_HDG 13
+#define CH_BRG 55
 #define CH_COG 50
+#define CH_VMC 92
 #define CH_OPT_VMC 101
 #define CH_OPT_HDG 102
 #define CH_OPT_TWA 103
 
+#define PIN_KEY GPIO_NUM_18 // KEY button, active low
+#define N_PAGES 2
+
+static lv_obj_t *s_pages[N_PAGES];
+static int s_page = 0;
 static const char *TAG = "expedition_app";
 static EventGroupHandle_t wifi_events;
 #define CONNECTED_BIT BIT0
 
 DisplayPort RlcdPort(12, 11, 5, 40, 41, LCD_WIDTH, LCD_HEIGHT);
+
+// Loop runs every 200 ms -> 75 passes = 1 sample/15 sec -> 
+// 40 bars = 40 x 15s = 600 sec or 10 min of history
+static constexpr int SAMPLE_EVERY = 75;
 
 // -----------------------------------------------------------------
 // Display Flush Callback for LVGL v9
@@ -210,6 +226,53 @@ static void handle_datagram(char *data)
 }
 
 // -----------------------------------------------------------------
+// Header / Lift calc => Good (positive) / Bad (negative)
+// -----------------------------------------------------------------
+static inline double wrap360(double deg)
+{
+    deg = fmod(deg, 360.0);
+    if (deg < 0.0)
+        deg += 360.0;
+    return deg;
+}
+
+// Wrap any angle into (-180, 180]
+static inline double norm180(double deg)
+{
+    deg = fmod(deg + 180.0, 360.0);
+    if (deg < 0.0)
+        deg += 360.0;
+    return deg - 180.0;
+}
+
+// + = good (lifted), - = bad (headed)
+static double lift_header(double twd, double hdg, double mrk_brg, double opt_hdg)
+{
+    double opt_twa = fabs(norm180(twd - opt_hdg));
+
+    /* Bearing error you'd have if the mark sat dead on the wind axis
+       while you sailed the polar angle (upwind: opt_twa, downwind: 180 - opt_twa) */
+    double baseline = (opt_twa <= 90.0) ? opt_twa : 180.0 - opt_twa;
+
+    double err_cur = fabs(norm180(mrk_brg - hdg)); /* actual HDG to mark */
+
+    return baseline - err_cur; /* + lifted, - headed */
+}
+
+// Value pushed into the bar chart: lift/header in degrees, clamped to +/-20
+static int8_t chart_value(double twd, double hdg, double mrk_brg, double opt_hdg)
+{
+    double v = lift_header(twd, hdg, mrk_brg, opt_hdg);
+
+    if (v > CHART_LIMIT_DEG)
+        v = CHART_LIMIT_DEG;
+    if (v < -CHART_LIMIT_DEG)
+        v = -CHART_LIMIT_DEG;
+
+    return (int8_t)lround(v);
+}
+
+// -----------------------------------------------------------------
 // UDP Task
 // -----------------------------------------------------------------
 static void udp_task(void *arg)
@@ -277,7 +340,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 
         if (Lvgl_lock(100))
         {
-            page1_set_wifi(false);
+            if (s_page == 0)
+            {
+                page1_set_wifi(false);
+            }
+            if (s_page == 1)
+            {
+                page2_set_wifi(false);
+            }
             Lvgl_unlock();
         }
 
@@ -332,41 +402,125 @@ static void wifi_connect(void)
 }
 
 // -----------------------------------------------------------------
+// Wi-Fi Status Check
+// -----------------------------------------------------------------
+bool expedition_wifi_up(void)
+{
+    if (wifi_events == NULL)
+    {
+        return false;
+    }
+    EventBits_t bits = xEventGroupGetBits(wifi_events);
+    return (bits & CONNECTED_BIT) != 0;
+}
+
+// -----------------------------------------------------------------
+// display page selection
+// -----------------------------------------------------------------
+static void show_page(int idx)
+{
+    s_page = idx;
+    if (Lvgl_lock(-1))
+    {
+        lv_screen_load(s_pages[idx]);
+        Lvgl_unlock();
+    }
+}
+
+// Polls KEY every 50 ms; a press must hold for 40 ms (debounce)
+static void button_task(void *arg)
+{
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << PIN_KEY;
+    cfg.mode = GPIO_MODE_INPUT;
+    cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+
+    int stable = 1, count = 0; // 1 = released
+    for (;;)
+    {
+        int level = gpio_get_level(PIN_KEY);
+        if (level != stable)
+        {
+            if (++count >= 4)
+            {
+                stable = level;
+                count = 0;
+                if (stable == 0)
+                    show_page((s_page + 1) % N_PAGES); // on press
+            }
+        }
+        else
+        {
+            count = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+// -----------------------------------------------------------------
 // Display Update Task
 // -----------------------------------------------------------------
-static void display_update_task(void *arg)
+static void ui_task(void *arg)
 {
-    static int8_t bar_history[40] = {0};
+    static int8_t history[40];
+    int n = 0;
+    double twa, hdg, vmc, o_twa, o_hdg, o_vmc, twd, brg;
 
     for (;;)
     {
-        double opt_twa = 0, opt_vmc = 0, opt_hdg = 0, twa = 0;
-        bool has_twa = expedition_get(CH_TWA, &twa, NULL);
-        bool has_opt_twa = expedition_get(CH_OPT_TWA, &opt_twa, NULL);
-        bool has_opt_vmc = expedition_get(CH_OPT_VMC, &opt_vmc, NULL);
-        bool has_opt_hdg = expedition_get(CH_OPT_HDG, &opt_hdg, NULL);
+        bool ok_twd = expedition_get(CH_TWD, &twd, NULL);
+        bool ok_brg = expedition_get(CH_BRG, &brg, NULL);
+        bool ok_twa = expedition_get(CH_TWA, &twa, NULL);
+        bool ok_hdg = expedition_get(CH_HDG, &hdg, NULL);
+        bool ok_vmc = expedition_get(CH_VMC, &vmc, NULL);
+        bool ok_otwa = expedition_get(CH_OPT_TWA, &o_twa, NULL);
+        bool ok_ohdg = expedition_get(CH_OPT_HDG, &o_hdg, NULL);
+        bool ok_ovmc = expedition_get(CH_OPT_VMC, &o_vmc, NULL);
+        bool wifi = expedition_wifi_up();
 
-        if (has_twa && has_opt_twa)
+        if (++n >= SAMPLE_EVERY)
         {
-            int8_t error = (int8_t)(twa - opt_twa);
-            memmove(&bar_history[0], &bar_history[1], sizeof(int8_t) * 39);
-            bar_history[39] = error;
+            n = 0;
+            memmove(&history[0], &history[1], sizeof(history) - 1);
+
+            if (ok_twd && ok_hdg && ok_brg && ok_ohdg)
+                history[39] = chart_value(twd, hdg, brg, o_hdg);
+            else
+                history[39] = history[38]; // reuse last value
         }
 
-        if (Lvgl_lock(100))
+        if (Lvgl_lock(-1))
         {
-            if (has_opt_twa)
-                page1_set_twa((int)round(opt_twa));
-            if (has_opt_vmc)
-                page1_set_vmc_x10((int)round(opt_vmc * 10.0));
-            if (has_opt_hdg)
-                page1_set_hdg((int)round(opt_hdg));
-            page1_set_bars(bar_history);
+            // Page 1 (opt values + chart)
+            page1_set_wifi(wifi);
+            if (ok_otwa)
+                page1_set_twa((int)lround(o_twa));
+            if (ok_ovmc)
+                page1_set_vmc((float)o_vmc);
+            if (ok_ohdg)
+                page1_set_hdg(wrap360(o_hdg));
+            page1_set_bars(history);
 
+            // Page 2 (actual + opt values)
+            page2_set_wifi(wifi);
+            if (ok_twa)
+                page2_set_twa((int)lround(twa));
+            if (ok_hdg)
+                page2_set_hdg(wrap360(hdg));
+            if (ok_vmc)
+                page2_set_vmc((float)vmc);
+            if (ok_otwa)
+                page2_set_opt_twa((int)lround(o_twa));
+            if (ok_ohdg)
+                page2_set_opt_hdg(wrap360(o_hdg));
+            if (ok_ovmc)
+                page2_set_opt_vmc((float)o_vmc);
             Lvgl_unlock();
         }
-
-        vTaskDelay(pdMS_TO_TICKS(200)); // Refresh UI at 5 Hz
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
@@ -382,8 +536,11 @@ extern "C" void app_main(void)
     // 2. Initialize and Load Custom UI
     if (Lvgl_lock(-1))
     {
-        lv_screen_load(page1_create());
+        s_pages[0] = page1_create();
+        s_pages[1] = page2_create();
         page1_set_wifi(false);
+        page2_set_wifi(false);
+        lv_screen_load(s_pages[0]);
         Lvgl_unlock();
     }
 
@@ -394,5 +551,15 @@ extern "C" void app_main(void)
     xTaskCreate(udp_task, "udp_rx", 4096, NULL, 5, NULL);
 
     // 5. Start Display Update Task
-    xTaskCreate(display_update_task, "ui_update", 4096, NULL, 4, NULL);
+    xTaskCreate(ui_task, "ui", 4096, NULL, 4, NULL);
+
+    // 6. Listen to botton press
+    xTaskCreate(button_task, "btn", 3072, NULL, 3, NULL);
+
+    #ifdef UI_DEMO
+        if (UI_DEMO==1)
+            page1_demo_start();
+        else
+            page2_demo_start();
+    #endif
 }
