@@ -1,7 +1,7 @@
 idf_component_register(SRCS 
     "main.cpp" "page1.cpp"
     INCLUDE_DIRS "."
-    REQUIRES app_bsp port_bsp ui_bsp user_app
+    REQUIRES app_bsp port_bsp
     PRIV_REQUIRES
         esp_event
         esp_wifi

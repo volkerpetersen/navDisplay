@@ -1,6 +1,8 @@
 /**
 ---------------------------------------------------------------------
 Expedition UDP receiver & LVGL Display for ESP32-S3 (ESP-IDF)
+---------------------------------------------------------------------
+
 make sure to have in sdkconfig
  CONFIG_LV_FONT_MONTSERRAT_40 = y
  CONFIG_LV_FONT_MONTSERRAT_14 = y
@@ -8,6 +10,17 @@ make sure to have in sdkconfig
  run in idf console at your current project directory
  ninja -C build -j 1
  to see all build errors
+
+ run idf.py menuconfig to change configurations (RAM, etc)
+
+
+1) Hardware / BSP Layer (port_bsp, lvgl_bsp): Encapsulates pinouts, bus timing, SPI/I2C init, and the RTOS lock mechanism.
+
+2) Data / Telemetry Layer (udp_task, channel_t): Thread-safe parser and ring buffer / atomic storage that knows nothing about the display.
+
+3) Presentation Layer (page1.cpp, display_pages.h): Pure UI layout and setters (page1_set_twa), unaware of where data originates.
+
+4) Application / Orchestrator (app_main, display_update_task): Pulls from the data store and pushes to UI setters under the LVGL mutex.
 ---------------------------------------------------------------------
 */
 
@@ -29,27 +42,26 @@ make sure to have in sdkconfig
 #include "esp_timer.h"
 #include "esp_event.h"
 #include "esp_wifi.h"
-#include "display_bsp.h"
-#include "lvgl_bsp.h"
-#include "user_app.h"
-#include "user_config.h"
 #include "nvs_flash.h"
 #include "lwip/sockets.h"
 
-// LVGL & UI Headers
+// Display & LVGL Port Drivers
+#include "display_bsp.h"
+#include "lvgl_bsp.h"
+
+// Custom Application UI
 #include "display_pages.h"
 #include "user_config.h"
 
-
 // --- Configuration ---
-#define WIFI_SSID "your_wifi_name"
-#define WIFI_PASSWORD "your_wifi_password"
+#define WIFI_SSID "navDisplay"
+#define WIFI_PASSWORD "zigzag.269"
 #define UDP_PORT 55055
 #define RX_BUF_SIZE 1500
 #define RX_TIMEOUT_S 5
-#define MAX_CHANNELS 20
+#define MAX_CHANNELS 128 // Increased to support channel IDs up to 103
 
-// Expedition Channel IDs (see toerns/expedition_UDP.py test script)
+// Expedition Channel IDs
 #define CH_BSP 1
 #define CH_TWA 4
 #define CH_TWD 6
@@ -59,14 +71,14 @@ make sure to have in sdkconfig
 #define CH_OPT_HDG 102
 #define CH_OPT_TWA 103
 
-    static const char *TAG = "expedition_app";
+static const char *TAG = "expedition_app";
 static EventGroupHandle_t wifi_events;
 #define CONNECTED_BIT BIT0
 
 DisplayPort RlcdPort(12, 11, 5, 40, 41, LCD_WIDTH, LCD_HEIGHT);
 
 // -----------------------------------------------------------------
-// Display Setup for LVGL ver 09
+// Display Flush Callback for LVGL v9
 // -----------------------------------------------------------------
 static void Lvgl_FlushCallback(lv_display_t *drv, const lv_area_t *area, uint8_t *color_map)
 {
@@ -118,6 +130,9 @@ bool expedition_get(int channel, double *value, int64_t *age_ms)
 
 static void store_value(int channel, double value)
 {
+    if (channel < 0 || channel >= MAX_CHANNELS)
+        return;
+
     portENTER_CRITICAL(&s_lock);
     s_channels[channel].value = value;
     s_channels[channel].updated_us = esp_timer_get_time();
@@ -260,7 +275,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGW(TAG, "Wi-Fi disconnected; retrying...");
         xEventGroupClearBits(wifi_events, CONNECTED_BIT);
 
-        // Update Wi-Fi UI Icon (Thread-safe with LVGL Lock)
         if (Lvgl_lock(100))
         {
             page1_set_wifi(false);
@@ -275,8 +289,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGI(TAG, "Connected! IP: " IPSTR, IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(wifi_events, CONNECTED_BIT);
 
-        // Update Wi-Fi UI Icon (Thread-safe with LVGL Lock)
-        if (Lvgl_lock(pdMS_TO_TICKS(100)))
+        if (Lvgl_lock(100))
         {
             page1_set_wifi(true);
             Lvgl_unlock();
@@ -333,17 +346,13 @@ static void display_update_task(void *arg)
         bool has_opt_vmc = expedition_get(CH_OPT_VMC, &opt_vmc, NULL);
         bool has_opt_hdg = expedition_get(CH_OPT_HDG, &opt_hdg, NULL);
 
-        // Calculate performance error for the bar chart (+20 to -20)
-        // Example: Target TWA vs Actual TWA
         if (has_twa && has_opt_twa)
         {
             int8_t error = (int8_t)(twa - opt_twa);
-            // Shift history buffer left and insert new reading
             memmove(&bar_history[0], &bar_history[1], sizeof(int8_t) * 39);
             bar_history[39] = error;
         }
 
-        // Lock LVGL before calling UI update functions
         if (Lvgl_lock(100))
         {
             if (has_opt_twa)
@@ -362,32 +371,27 @@ static void display_update_task(void *arg)
 }
 
 // -----------------------------------------------------------------
-// Main Entrypoint for cpp app
+// Main Entrypoint
 // -----------------------------------------------------------------
 extern "C" void app_main(void)
 {
-    // 1. Initialize Waveshare RLCD Display
+    // 1. Initialize Waveshare RLCD Hardware & LVGL Port
     RlcdPort.RLCD_Init();
     Lvgl_PortInit(400, 300, Lvgl_FlushCallback);
+
+    // 2. Initialize and Load Custom UI
     if (Lvgl_lock(-1))
     {
-        UserApp_UiInit();
+        lv_screen_load(page1_create());
+        page1_set_wifi(false);
         Lvgl_unlock();
     }
 
-    // 2. Initialize Wi-Fi
+    // 3. Connect to Wi-Fi
     wifi_connect();
 
-    // 3. Start Expedition UDP receiver
+    // 4. Start Expedition UDP Receiver Task
     xTaskCreate(udp_task, "udp_rx", 4096, NULL, 5, NULL);
-
-    // 4. Load Page 1 into LVGL
-    if (Lvgl_lock(1000))
-    {
-        lv_screen_load(page1_create());
-        page1_set_wifi(false); // Initially false until IP is obtained
-        Lvgl_unlock();
-    }
 
     // 5. Start Display Update Task
     xTaskCreate(display_update_task, "ui_update", 4096, NULL, 4, NULL);
