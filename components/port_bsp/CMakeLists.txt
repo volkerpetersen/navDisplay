@@ -1,0 +1,9 @@
+idf_component_register(
+    SRCS 
+    "display_bsp.cpp" 
+    REQUIRES 
+    driver
+    esp_lcd
+    esp_timer 
+    INCLUDE_DIRS 
+    "./")
