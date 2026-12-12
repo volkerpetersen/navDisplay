@@ -76,7 +76,7 @@ void ui_set_label_float1(lv_obj_t *label, float val)
     if (label)
     {
         char buf[16];
-        snprintf(buf, sizeof(buf), "%.1f", (double)val);
+        snprintf(buf, sizeof(buf), "%.1f", val);
         lv_label_set_text(label, buf);
     }
 }

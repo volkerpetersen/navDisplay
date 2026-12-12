@@ -1,5 +1,6 @@
 /* page1.cpp: LVGL 9.x, monochrome (1-bit) friendly */
 #include "display_pages.h"
+#include <math.h>
 
 #define N_BARS 40
 #define TITLE_H 16
@@ -40,8 +41,8 @@ static void set_bar(int i, int v)
 
 /* ---------- Public API ---------- */
 
-void page1_set_twa(int deg) { ui_set_label_int(val_opt_twa, deg); }
-void page1_set_hdg(int deg) { ui_set_label_int(val_opt_hdg, deg); }
+void page1_set_twa(float deg) { ui_set_label_int(val_opt_twa, roundf(deg)); }
+void page1_set_hdg(float deg) { ui_set_label_int(val_opt_hdg, roundf(deg)); }
 void page1_set_vmc(float kts) { ui_set_label_float1(val_opt_vmc, kts); }
 
 void page1_set_bars(const int8_t *vals)

@@ -1,5 +1,6 @@
 /* page2.cpp: LVGL 9.x, monochrome (1-bit) friendly */
 #include "display_pages.h"
+#include <math.h>
 
 enum Slot
 {
@@ -18,11 +19,11 @@ static lv_obj_t *s_batt;
 
 /* ---------- Public API ---------- */
 
-void page2_set_twa(int deg) { ui_set_label_int(s_val[S_TWA], deg); }
-void page2_set_hdg(int deg) { ui_set_label_int(s_val[S_HDG], deg); }
+void page2_set_twa(float deg) { ui_set_label_int(s_val[S_TWA], roundf(deg)); }
+void page2_set_hdg(float deg) {ui_set_label_int(s_val[S_HDG], roundf(deg)); }
 void page2_set_vmc(float kts) { ui_set_label_float1(s_val[S_VMC], kts); }
-void page2_set_opt_twa(int deg) { ui_set_label_int(s_val[S_OPT_TWA], deg); }
-void page2_set_opt_hdg(int deg) { ui_set_label_int(s_val[S_OPT_HDG], deg); }
+void page2_set_opt_twa(float deg) {ui_set_label_int(s_val[S_OPT_TWA], roundf(deg)); }
+void page2_set_opt_hdg(float deg) {ui_set_label_int(s_val[S_OPT_HDG], roundf(deg)); }
 void page2_set_opt_vmc(float k) { ui_set_label_float1(s_val[S_OPT_VMC], k); }
 
 void page2_set_wifi(bool connected)

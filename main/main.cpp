@@ -30,6 +30,7 @@ make sure to have in sdkconfig
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -56,42 +57,83 @@ make sure to have in sdkconfig
 // Custom Application UI
 #include "display_pages.h"
 
-
 // --- Configuration ---
-//#define UI_DEMO 1
 #define WIFI_SSID "navDisplay"
 #define WIFI_PASSWORD "zigzag.269"
 #define UDP_PORT 55055
 #define RX_BUF_SIZE 1500
 #define RX_TIMEOUT_S 5
-#define MAX_CHANNELS 128 // Increased to support channel IDs up to 103
-
-// Expedition Channel IDs
-#define CH_BSP 1
-#define CH_TWA 4
-#define CH_TWD 6
-#define CH_HDG 13
-#define CH_BRG 55
-#define CH_COG 50
-#define CH_VMC 92
-#define CH_OPT_VMC 101
-#define CH_OPT_HDG 102
-#define CH_OPT_TWA 103
-
-#define PIN_KEY GPIO_NUM_18 // KEY button, active low
+#define PIN_KEY GPIO_NUM_18   // KEY button, active low
 #define N_PAGES 2
+#define CONNECTED_BIT BIT0
+#define STALE_MS 5000         // older data is treated as invalid
 
+// UI Loop runs every UPDATE_FREQUENCY 500 ms
+// The bar chart gets updated after SAMPLE_EVERY UI updates
+// 40 bars holding 10 min of history ==> each bar every 15 sec
+// 30 x 0.500 = 15 sec
+#define UPDATE_FREQUENCY 500  // in milli-seconds between updates
+#define SAMPLE_EVERY 30       // see math above
+
+// Expedition Channel IDs. Check out Expedition log file or
+// https://github.com/TTCMarine/Expedition-Python/blob/main/Expedition/enums.py
+typedef struct
+{
+    uint8_t channel;      // Expedition channel number
+    bool valid_value;     // do we have a non-stale, valid value
+    float value;          // latest value from Expedition
+    uint32_t last_update; // ms since last boot
+} channel_t;
+
+// Keys: the enum is the index into the table
+// the MUST be in the same sequence in this table as well
+// as in the static channel_t s_channels[CH_COUNT]
+typedef enum
+{
+    CH_BSP,
+    CH_TWA,
+    CH_TWS,
+    CH_TWD,
+    CH_HDG,
+    CH_BRG,
+    CH_COG,
+    CH_VMC,
+    CH_OPT_VMC,
+    CH_OPT_HDG,
+    CH_OPT_TWA,
+    CH_MkRng,
+    CH_MkBrg,
+    CH_COUNT
+} ch_key_t;
+
+// contains the actual Expedition channel numbers HDG=>13
+static channel_t s_channels[CH_COUNT] =
+{
+    //  channel, valid, value, last_update
+    {1, false, 0.0f, 0},   // CH_BSP
+    {4, false, 0.0f, 0},   // CH_TWA
+    {5, false, 0.0f, 0},   // CH_TWS
+    {6, false, 0.0f, 0},   // CH_TWD
+    {13, false, 0.0f, 0},  // CH_HDG
+    {55, false, 0.0f, 0},  // CH_BRG
+    {50, false, 0.0f, 0},  // CH_COG
+    {92, false, 0.0f, 0},  // CH_VMC
+    {101, false, 0.0f, 0}, // CH_OPT_VMC
+    {102, false, 0.0f, 0}, // CH_OPT_HDG
+    {103, false, 0.0f, 0}, // CH_OPT_TWA
+    {105, false, 0.0f, 0}, // CH_MkRng
+    {106, false, 0.0f, 0}, // CH_MkBrg
+};
+
+static_assert(sizeof(s_channels) / sizeof(s_channels[0]) == CH_COUNT,
+              "s_channels size must match ch_key_t");
 static lv_obj_t *s_pages[N_PAGES];
 static int s_page = 0;
 static const char *TAG = "expedition_app";
 static EventGroupHandle_t wifi_events;
-#define CONNECTED_BIT BIT0
 
 DisplayPort RlcdPort(12, 11, 5, 40, 41, LCD_WIDTH, LCD_HEIGHT);
 
-// Loop runs every 200 ms -> 75 passes = 1 sample/15 sec -> 
-// 40 bars = 40 x 15s = 600 sec or 10 min of history
-static constexpr int SAMPLE_EVERY = 75;
 
 // -----------------------------------------------------------------
 // Display Flush Callback for LVGL v9
@@ -113,47 +155,42 @@ static void Lvgl_FlushCallback(lv_display_t *drv, const lv_area_t *area, uint8_t
 }
 
 // -----------------------------------------------------------------
-// Channel Storage
+// Expedition Channel Data Access functions
 // -----------------------------------------------------------------
-typedef struct
+static bool expedition_get(ch_key_t k, float *out, uint32_t *updated_ms)
 {
-    double value;
-    int64_t updated_us;
-    bool valid;
-} channel_t;
-
-static channel_t s_channels[MAX_CHANNELS];
-static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
-
-bool expedition_get(int channel, double *value, int64_t *age_ms)
-{
-    if (channel < 0 || channel >= MAX_CHANNELS)
+    const channel_t *c = &s_channels[k];
+    if (!c->valid_value)
         return false;
 
-    channel_t c;
-    portENTER_CRITICAL(&s_lock);
-    c = s_channels[channel];
-    portEXIT_CRITICAL(&s_lock);
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if ((uint32_t)(now - c->last_update) > STALE_MS)
+        return false; // stale
 
-    if (!c.valid)
-        return false;
-    if (value)
-        *value = c.value;
-    if (age_ms)
-        *age_ms = (esp_timer_get_time() - c.updated_us) / 1000;
+    if (out)
+        *out = c->value;
+    if (updated_ms)
+        *updated_ms = c->last_update;
     return true;
 }
 
-static void store_value(int channel, double value)
+// Used when parsing incoming data: channel number -> table entry
+static channel_t *find_channel(int ch_num)
 {
-    if (channel < 0 || channel >= MAX_CHANNELS)
-        return;
+    for (int i = 0; i < CH_COUNT; i++)
+        if (s_channels[i].channel == ch_num)
+            return &s_channels[i];
+    return NULL; // channel we don't care about
+}
 
-    portENTER_CRITICAL(&s_lock);
-    s_channels[channel].value = value;
-    s_channels[channel].updated_us = esp_timer_get_time();
-    s_channels[channel].valid = true;
-    portEXIT_CRITICAL(&s_lock);
+static void store_value(int ch_num, float v)
+{
+    channel_t *c = find_channel(ch_num);
+    if (!c)
+        return; // channel we don't track
+    c->value = v;
+    c->last_update = (uint32_t)(esp_timer_get_time() / 1000);
+    c->valid_value = true;
 }
 
 // -----------------------------------------------------------------
@@ -193,7 +230,7 @@ static void parse_line(char *line)
     if (end == tok || *end != '\0' || boat != 0)
         return; // boat 0 only
 
-    for (;;)
+    while (true)
     {
         char *ch_tok = strtok_r(NULL, ",", &save);
         if (!ch_tok)
@@ -203,14 +240,14 @@ static void parse_line(char *line)
             return;
 
         long channel = strtol(ch_tok, &end, 10);
-        if (end == ch_tok || *end != '\0' || channel < 0 || channel >= MAX_CHANNELS)
-            return;
+        if (end == ch_tok || *end != '\0' || channel < 0)
+            return; // malformed channel field
 
-        double value = strtod(val_tok, &end);
+        float value = strtof(val_tok, &end);
         if (end == val_tok || *end != '\0' || !isfinite(value))
             return;
 
-        store_value((int)channel, value);
+        store_value((int)channel, value); // ignores untracked channels
     }
 }
 
@@ -228,7 +265,7 @@ static void handle_datagram(char *data)
 // -----------------------------------------------------------------
 // Header / Lift calc => Good (positive) / Bad (negative)
 // -----------------------------------------------------------------
-static inline double wrap360(double deg)
+static inline float wrap360(float deg)
 {
     deg = fmod(deg, 360.0);
     if (deg < 0.0)
@@ -237,7 +274,7 @@ static inline double wrap360(double deg)
 }
 
 // Wrap any angle into (-180, 180]
-static inline double norm180(double deg)
+static inline float norm180(float deg)
 {
     deg = fmod(deg + 180.0, 360.0);
     if (deg < 0.0)
@@ -246,30 +283,29 @@ static inline double norm180(double deg)
 }
 
 // + = good (lifted), - = bad (headed)
-static double lift_header(double twd, double hdg, double mrk_brg, double opt_hdg)
+static float lift_header(float twd, float hdg, float mrk_brg, float opt_hdg)
 {
-    double opt_twa = fabs(norm180(twd - opt_hdg));
+    float opt_twa = fabs(norm180(twd - opt_hdg));
 
     /* Bearing error you'd have if the mark sat dead on the wind axis
        while you sailed the polar angle (upwind: opt_twa, downwind: 180 - opt_twa) */
-    double baseline = (opt_twa <= 90.0) ? opt_twa : 180.0 - opt_twa;
+    float baseline = (opt_twa <= 90.0) ? opt_twa : 180.0 - opt_twa;
 
-    double err_cur = fabs(norm180(mrk_brg - hdg)); /* actual HDG to mark */
+    float err_cur = fabs(norm180(mrk_brg - hdg)); // actual HDG to mark
 
-    return baseline - err_cur; /* + lifted, - headed */
+    return baseline - err_cur; // + lifted, - headed
 }
 
-// Value pushed into the bar chart: lift/header in degrees, clamped to +/-20
-static int8_t chart_value(double twd, double hdg, double mrk_brg, double opt_hdg)
+// Value pushed into the bar chart: lift/header in degrees,
+// clamped to +/-CHART_LIMIT_DEG
+static int8_t chart_value(float v)
 {
-    double v = lift_header(twd, hdg, mrk_brg, opt_hdg);
-
     if (v > CHART_LIMIT_DEG)
         v = CHART_LIMIT_DEG;
     if (v < -CHART_LIMIT_DEG)
         v = -CHART_LIMIT_DEG;
 
-    return (int8_t)lround(v);
+    return (int8_t)roundf(v);
 }
 
 // -----------------------------------------------------------------
@@ -279,7 +315,7 @@ static void udp_task(void *arg)
 {
     static char buf[RX_BUF_SIZE + 1];
 
-    for (;;)
+    while (true)
     {
         int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (sock < 0)
@@ -305,7 +341,7 @@ static void udp_task(void *arg)
 
         ESP_LOGI(TAG, "Listening on UDP port %d", UDP_PORT);
 
-        for (;;)
+        while (true)
         {
             int len = recvfrom(sock, buf, RX_BUF_SIZE, 0, NULL, NULL);
             if (len < 0)
@@ -439,7 +475,7 @@ static void button_task(void *arg)
     gpio_config(&cfg);
 
     int stable = 1, count = 0; // 1 = released
-    for (;;)
+    while (true)
     {
         int level = gpio_get_level(PIN_KEY);
         if (level != stable)
@@ -448,8 +484,11 @@ static void button_task(void *arg)
             {
                 stable = level;
                 count = 0;
-                if (stable == 0)
-                    show_page((s_page + 1) % N_PAGES); // on press
+                if (stable == 0) // on press
+                {
+                    s_page = (s_page + 1) % N_PAGES;
+                    show_page(s_page); 
+                }
             }
         }
         else
@@ -461,18 +500,20 @@ static void button_task(void *arg)
 }
 
 // -----------------------------------------------------------------
-// Display Update Task
+// UI Display Update Task
 // -----------------------------------------------------------------
 static void ui_task(void *arg)
 {
     static int8_t history[40];
     int n = 0;
-    double twa, hdg, vmc, o_twa, o_hdg, o_vmc, twd, brg;
+    int ctr = 0;
+    float twa, hdg, vmc, o_twa, o_hdg, o_vmc, twd, mk_brg;
+    float sumLiftHeader = 0.0;
 
-    for (;;)
+    while (true)
     {
         bool ok_twd = expedition_get(CH_TWD, &twd, NULL);
-        bool ok_brg = expedition_get(CH_BRG, &brg, NULL);
+        bool ok_mkbrg = expedition_get(CH_MkBrg, &mk_brg, NULL);
         bool ok_twa = expedition_get(CH_TWA, &twa, NULL);
         bool ok_hdg = expedition_get(CH_HDG, &hdg, NULL);
         bool ok_vmc = expedition_get(CH_VMC, &vmc, NULL);
@@ -481,49 +522,58 @@ static void ui_task(void *arg)
         bool ok_ovmc = expedition_get(CH_OPT_VMC, &o_vmc, NULL);
         bool wifi = expedition_wifi_up();
 
+        // compute the average of the SAMPLE_EVERY lift/header values
+        if (ok_twd && ok_hdg && ok_mkbrg && ok_ohdg)
+        {
+            sumLiftHeader += lift_header(twd, hdg, mk_brg, o_hdg);
+            ctr++;
+        }
+
         if (++n >= SAMPLE_EVERY)
         {
-            n = 0;
             memmove(&history[0], &history[1], sizeof(history) - 1);
-
-            if (ok_twd && ok_hdg && ok_brg && ok_ohdg)
-                history[39] = chart_value(twd, hdg, brg, o_hdg);
-            else
-                history[39] = history[38]; // reuse last value
+            history[39] = chart_value(sumLiftHeader / ctr);
+            sumLiftHeader = 0.0;
+            n = 0;
+            ctr = 0;
         }
 
         if (Lvgl_lock(-1))
         {
-            // Page 1 (opt values + chart)
-            page1_set_wifi(wifi);
-            if (ok_otwa)
-                page1_set_twa((int)lround(o_twa));
-            if (ok_ovmc)
-                page1_set_vmc((float)o_vmc);
-            if (ok_ohdg)
-                page1_set_hdg(wrap360(o_hdg));
-            page1_set_bars(history);
-
-            // Page 2 (actual + opt values)
-            page2_set_wifi(wifi);
-            if (ok_twa)
-                page2_set_twa((int)lround(twa));
-            if (ok_hdg)
-                page2_set_hdg(wrap360(hdg));
-            if (ok_vmc)
-                page2_set_vmc((float)vmc);
-            if (ok_otwa)
-                page2_set_opt_twa((int)lround(o_twa));
-            if (ok_ohdg)
-                page2_set_opt_hdg(wrap360(o_hdg));
-            if (ok_ovmc)
-                page2_set_opt_vmc((float)o_vmc);
+            if (s_page == 0)
+            {
+                // Page 1: 2x2 grid with opt values + chart
+                page1_set_wifi(wifi);
+                if (ok_otwa)
+                    page1_set_twa(o_twa);
+                if (ok_ovmc)
+                    page1_set_vmc(o_vmc);
+                if (ok_ohdg)
+                    page1_set_hdg(wrap360(o_hdg));
+                page1_set_bars(history);
+            }
+            else if (s_page == 1)
+            {
+                // Page 2: 2x3 grid with actual + opt values
+                page2_set_wifi(wifi);
+                if (ok_twa)
+                    page2_set_twa(twa);
+                if (ok_hdg)
+                    page2_set_hdg(wrap360(hdg));
+                if (ok_vmc)
+                    page2_set_vmc(vmc);
+                if (ok_otwa)
+                    page2_set_opt_twa(o_twa);
+                if (ok_ohdg)
+                    page2_set_opt_hdg(wrap360(o_hdg));
+                if (ok_ovmc)
+                    page2_set_opt_vmc(o_vmc);
+            }
             Lvgl_unlock();
         }
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(UPDATE_FREQUENCY));
     }
 }
-
 // -----------------------------------------------------------------
 // Main Entrypoint
 // -----------------------------------------------------------------

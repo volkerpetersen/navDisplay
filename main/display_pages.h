@@ -8,19 +8,19 @@
 extern "C" {
 #endif
     lv_obj_t *page1_create(void);
-    void page1_set_twa(int deg);
+    void page1_set_twa(float deg);
     void page1_set_vmc(float kts);
-    void page1_set_hdg(int deg);
+    void page1_set_hdg(float deg);
     void page1_set_bars(const int8_t *vals);
     void page1_set_wifi(bool connected);
     void page1_set_battery(int pct);
 
     lv_obj_t *page2_create(void);
-    void page2_set_twa(int deg);
-    void page2_set_hdg(int deg);
+    void page2_set_twa(float deg);
+    void page2_set_hdg(float deg);
     void page2_set_vmc(float kts);
-    void page2_set_opt_twa(int deg);
-    void page2_set_opt_hdg(int deg);
+    void page2_set_opt_twa(float deg);
+    void page2_set_opt_hdg(float deg);
     void page2_set_opt_vmc(float kts);
     void page2_set_wifi(bool connected);
     void page2_set_battery(int pct);
